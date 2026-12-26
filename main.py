@@ -1,586 +1,683 @@
+"""Job Radar v2 — core-first, enriched, deduped, batch-scored.
+
+Design rules (why v1 sent trash):
+- Jobware search pages only expose link text ('Job "..." ansehen', company
+  'jobware', no description). v1 scored that title-only at the 65 cap and
+  alerted at >=55. v2 enriches every candidate from its detail page
+  (JSON-LD JobPosting first), and a job with no real description NEVER alerts.
+- Cross-source dedupe on normalized title (BA + Jobware mirror of the same
+  LAN role collapse to one, keeping the richer/direct source).
+- Hard gates before any LLM spend: agencies (FERCHAU & co), off-core titles,
+  licence-B, 3+ years / mehrjährige Erfahrung, senior/trades/sales/IT titles.
+- Core-first lanes: lab automation > measurement/test/calibration > cobot/
+  robotics > instrumentation application/support > Python workflow/data >
+  quality/validation. Generic spray only survives with entry/English signal.
+- LLM: ONE Groq call per batch of 10, JSON in/out, explicit rubric,
+  why/blockers/route per job. Threshold 70.
+"""
+import base64
+import html as html_lib
+import json
 import os
 import re
 import time
-import requests
-import xml.etree.ElementTree as ET
-from urllib.parse import quote
-from google import genai
-from groq import Groq
+import unicodedata
+from urllib.parse import quote, urljoin
 
-TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-GEMINI_KEY = os.environ["GEMINI_KEY"]
+import requests
+
+try:
+    from groq import Groq
+except Exception:  # pragma: no cover
+    Groq = None
+try:
+    from google import genai
+except Exception:  # pragma: no cover
+    genai = None
+
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+GEMINI_KEY = os.environ.get("GEMINI_KEY", "")
 GROQ_KEY = os.environ.get("GROQ_KEY", "")
 
-DACH_CITIES = [
-    "germany", "deutschland", "berlin", "münchen", "munich", "hamburg",
-    "frankfurt", "köln", "cologne", "düsseldorf", "dusseldorf", "stuttgart",
-    "leipzig", "dresden", "hannover", "nürnberg", "nuremberg", "bremen",
-    "essen", "dortmund", "bonn", "mainz", "wiesbaden", "karlsruhe",
-    "mannheim", "augsburg", "aachen", "münster", "muenster", "freiburg",
-    "kiel", "rostock", "potsdam", "erfurt", "magdeburg", "saarbrücken",
-    "krefeld", "wolfsburg", "ingolstadt", "regensburg", "ulm", "heilbronn",
-    "paderborn", "bielefeld", "göttingen", "kassel", "würzburg",
-    "verl", "gütersloh", "guetersloh", "espelkamp", "ichtershausen",
-    "österreich", "austria", "wien", "vienna", "graz", "linz",
-    "salzburg", "innsbruck", "klagenfurt",
+MIN_MATCH = 70
+MIN_DESC_CHARS = 300          # below this = title-only, never alert
+MAX_SCORE_JOBS = 30           # LLM budget per run
+BATCH_SIZE = 10
+MAX_ENRICH = 70               # detail-page fetches per run
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; JobRadar/2.0)"}
+SOURCE_PRIORITY = {"bundesagentur": 3, "arbeitnow": 2, "jobware": 1}
+
+CV_SUMMARY = """M.Sc. Advanced Industrial Engineering (1.9), TH Rosenheim.
+CORE 1 — BAM Berlin thesis: PyironFlow (Python) visual-programming workflow for
+electrochemical lab automation; Ender-3 positioning unit + PalmSens
+potentiostat (CV/OCP/CA, MethodSCRIPT, serial/G-code/APIs); calibration,
+validation, repeatability; FAIR data (JSON-LD, PROV-O, RO-Crate).
+CORE 2 — Cobot HiL bench: Omron TM5-900/TMFlow, inductive probes, IMBus,
+shaft measurement, auto-calibration, 3D-printed carriers/grippers.
+Also: measurement/test/calibration, quality/validation, instrumentation
+application/support, requirements/URS, Python/SQL/Git/Docker.
+English C1, German B1/B2 (speaking weakest). No car, no EU licence.
+Based Söchtenau, relocates anywhere DE/AT, available immediately, ~40k flex."""
+
+# ---------------------------------------------------------------- text utils
+def fix_mojibake(s):
+    if not s:
+        return ""
+    if "Ã" in s or "â€" in s:
+        try:
+            s = s.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    return s
+
+def clean_text(s):
+    s = html_lib.unescape(fix_mojibake(s or ""))
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+def clean_title(s):
+    s = clean_text(s)
+    s = re.sub(r'^Job\s+["“”\'](.+?)["“”\']\s+ansehen$', r"\1", s, flags=re.I)
+    s = re.sub(r'\s+ansehen$', "", s, flags=re.I)
+    return s.strip(' "“”\'')
+
+def fold(s):
+    s = clean_text(s).lower().replace("ß", "ss")
+    s = unicodedata.normalize("NFKD", s)
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+def norm_key(title, company=""):
+    t = fold(title)
+    t = re.sub(r"\(m/w/d\)|\(w/m/d\)|\(m/f/d\)|\(all genders\)", " ", t)
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+# ------------------------------------------------------------------- rejects
+AGENCY_RE = re.compile(
+    r"ferchau|randstad|adecco|manpower|trenkwalder|expertum|agento|"
+    r"personaldienst|zeitarbeit|arbeitnehmerüberlassung|"
+    r"ingenieurdienstleist|jc consulting|hays|gulp|progressive|"
+    r" brunel|dis ag|avitea|teamkompetent", re.I)
+
+OFFCORE_TITLE_RE = re.compile(
+    r"technischer redakteur|technical writer|laser|servicemonteur|"
+    r"\bmonteur\b|montage|wissenschaftlicher mitarbeiter|"
+    r"doktorand|phd|promotion|postdoc|temperaturmesstechnik|"
+    r"werkstudent|working student|praktik|ausbildung|azubi|"
+    r"\bsenior\b|\blead\b|head of|director|principal|teamleiter|"
+    r"projektleiter(?!.*labor)|entwicklungsingenieur|"
+    r"softwareentwickler|full.?stack|backend|frontend|devops|"
+    r"embedded|firmware|plc|sps-programmier|"
+    r"sales|vertrieb|außendienst|aussendienst|account manager|"
+    r"customer success|call.?center|kundendienst|"
+    r"schweißer|schlosser|elektriker|elektroniker|cnc|zerspan|"
+    r"konstrukteur|technischer zeichner|chemikant|"
+    r"pflege|koch|kellner|hotel|gastronomie|"
+    r"buchhaltung|controller|recruit|personalreferent|"
+    r"cleanroom|reinraum|halbleiter|semiconductor|"
+    r"quality inspector|optical engineer", re.I)
+
+LICENCE_RE = re.compile(
+    r"(führerschein|fuehrerschein|fahrerlaubnis|driving licen[cs]e)"
+    r"[^.]{0,40}(klasse\s*b|class\s*b|erforderlich|vorausgesetzt|"
+    r"notwendig|required|pflicht)|"
+    r"(klasse\s*b)[^.]{0,30}(führerschein|erforderlich|voraussetzung)", re.I)
+
+EXPERIENCE_NUMERIC_RE = re.compile(  # explicit 3+ years: hard, no override
+    r"(mindestens|mind\.?|min\.?|ab|über|mehr als)\s*"
+    r"([3-9]|drei|vier|fünf|sechs|sieben|acht|neun|zehn)\s*"
+    r"(jahre|jahren|years)|"
+    r"([3-9])\s*\+?\s*(jahre|years)\s+(berufs)?erfahrung|"
+    r"several years|3\+ years", re.I)
+EXPERIENCE_VAGUE_RE = re.compile(  # vague seniority: entry signal overrides
+    r"(mehrjährige|langjährige|fundierte|einschlägige)\s+"
+    r"(berufs)?erfahrung", re.I)
+
+GERMAN_HARD_RE = re.compile(
+    r"sehr gute[rn]?\s+deutsch|verhandlungssicher\w*\s+deutsch|"
+    r"fließend\w*\s+deutsch|deutsch\s*\(?c[12]\)?|muttersprach\w*\s+deutsch|"
+    r"native german", re.I)
+
+ENTRY_RE = re.compile(
+    r"junior|berufseinsteiger|berufseinstieg|absolvent|trainee|graduate|"
+    r"entry.level|quereinsteiger|ohne (berufs)?erfahrung|"
+    r"keine (berufs)?erfahrung|erfahrung (nicht|keine) (erforderlich|"
+    r"zwingend|voraussetzung)|erste (berufs)?erfahrung|"
+    r"0\s*[-–]\s*[123]\s*jahre|bis zu [23] jahren?|young professional|"
+    r"hochschulabsolvent|einsteiger", re.I)
+
+ENGLISH_RE = re.compile(
+    r"english|englisch|international|global|fluent english|"
+    r"working language.{0,20}english|company language.{0,20}english", re.I)
+
+# Core lanes: (points, pattern). Title hit counts double.
+LANES = [
+    (30, r"laborautomatisierung|laborautomation|lab(oratory)? automation|"
+         r"laborinformatik|lab informatics|lims|elektrochem|electrochem|"
+         r"potentiostat|pyiron"),
+    (26, r"messtechnik|messtechniker|messingenieur|measurement|"
+         r"prüfstand|teststand|prüftechnik|prüftechniker|testingenieur|"
+         r"test engineer|testautomatisierung|test automation|"
+         r"kalibrier|calibration|prüfmittel|messsystem"),
+    (24, r"cobot|kollaborativer roboter|collaborative robot|robotik|"
+         r"robotics|roboter|omron|tmflow"),
+    (20, r"applikationsingenieur|application engineer|"
+         r"technischer support|technical support|instrumentation|"
+         r"gerätebetreuung|anwendungsingenieur|serviceingenieur|"
+         r"field service|support engineer"),
+    (18, r"python|workflow|datenpipeline|data engineer|"
+         r"scientific software|forschungsdaten|fair data|metadata|"
+         r"anforderungs|requirements|urs\b"),
+    (12, r"qualität|quality|validierung|validation|qualitätssicherung|"
+         r"qualitätsprüfer|qualitaetspruefer|qs\b|qa\b"),
 ]
+LANE_RES = [(p, re.compile(pat, re.I)) for p, pat in LANES]
 
-def is_dach(location):
-    loc = (location or "").lower()
-    return any(c in loc for c in DACH_CITIES)
+def lane_score(title, desc):
+    score, hits = 0, []
+    for pts, rx in LANE_RES:
+        if rx.search(title):
+            score += pts * 2; hits.append(rx.pattern[:24])
+        elif rx.search(desc[:3000]):
+            score += pts; hits.append(rx.pattern[:24])
+    return score, hits
 
-HARD_REJECT_TITLE_RE = re.compile(
-    r"\b("
-    r"werkstudent|working.?student|praktikant|praktikum|ausbildung|"
-    r"auszubildende|azubi|dual(es)? studium|internship|intern|"
-    r"senior|sr|lead|head.?of|director|vp|chief|principal|staff|"
-    r"managing.?director|geschäftsführer|leitung|führungskraft|"
-    r"teamleiter|teamleiterin|projektleiter|"
-    r"developer|entwickler|full.?stack|fullstack|"
-    r"backend|back.?end|frontend|front.?end|devops|site.?reliability|"
-    r"cloud.?engineer|mobile.?developer|ios.?developer|android.?developer|"
-    r"machine.?learning|ml.?engineer|ml.?ops|ai.?engineer|platform.?engineer|"
-    r"engineering.?manager|product.?manager|program.?manager|"
-    r"account.?manager|account.?executive|sales.?manager|"
-    r"marketing.?manager|hr.?manager|hr.?generalist|it.?manager|"
-    r"office.?manager|backoffice.?manager|"
-    r"supplier.?development|lieferantenmanager|"
-    r"sales.?engineer|vertriebsingenieur|außendienst|aussendienst|"
-    r"controller|fp.?&.?a|accounting|buchhaltung|bilanzbuchhalter|"
-    r"ui.?ux|designer|grafiker|graphic|"
-    r"embedded|sentinel|quality.?inspector|optical|thermal|"
-    r"vehicle|forward.?deployed|"
-    r"customer.?success|customer.?service|kundendienst|"
-    r"kundenbetreuer|kundenberater|call.?center|telefonist|"
-    r"systemadministrator|system.?administrator|it.?systemadmin|"
-    r"generalist|generalistin|recruiter|recruiting|"
-    r"pflege|nursing|krankenpflege|"
-    r"gastronomie|restaurant|hotel|kellner|koch|küche|"
-    r"kyc|aml|geldwäsche|geldwaesche|"
-    r"compliance|compliance.?manager|compliance.?analyst|"
-    r"bankkaufmann|bankkauffrau|banking.?operations|"
-    r"data.?steward|data.?governance|data.?quality|"
-    r"master.?data|stammdaten|stammdatenmanagement|"
-    r"sanctions|transaction.?monitoring|financial.?crime|"
-    r"audit\w*|revision\w*|datenschutz\w*|data.?protection|"
-    r"risk.?management|risikomanagement|regulator\w*|"
-    r"it.?systemintegrator|it.?systemintegration|fachinformatiker|"
-    r"no.?code|low.?code|saas|crm.?manager|it.?support|"
-    r"it.?workplace|netzwerk|firewall|"
-    r"schweißer|schlosser|elektriker|elektroniker|elektromonteur|"
-    r"industrieelektroniker|monteur|montagemitarbeiter|montagefachkraft|"
-    r"produktionsmitarbeiter|produktionsfachkraft|fertigungsmitarbeiter|"
-    r"zerspanungsmechaniker|zerspanungsprogrammierer|fräser|cnc|"
-    r"industriemechaniker|anlagenmechaniker|servicetechniker|"
-    r"chemikant|mikrotechnologe|werkzeugmechaniker|schreiner|"
-    r"konstrukteur|konstruktionsingenieur|bim|revit|technischer.?zeichner|"
-    r"trafomonteur|verdrahter|elektromaschinenmonteur|"
-    r"teamassistenz|personalsachbearbeiter|speditionskaufmann|"
-    r"lagerlogistik|kommissionierer|ressourcenplaner|terminplaner|"
-    r"logistikplaner|kaufm\w*"
-    r")\b", re.IGNORECASE)
+def hard_reject(job):
+    """Return reason string or None. Pure function — unit-tested."""
+    title = clean_title(job.get("title", ""))
+    company = clean_text(job.get("company", ""))
+    desc = clean_text(job.get("description", ""))
+    blob = f"{title} {desc}"
+    if not title or len(title) < 6:
+        return "empty-title"
+    if company.lower() in ("jobware", "bundesagentur", "arbeitnow"):
+        company = ""  # aggregator placeholder, not a real employer
+    if AGENCY_RE.search(company) or AGENCY_RE.search(title):
+        return "agency"
+    if OFFCORE_TITLE_RE.search(title):
+        return "off-core-title"
+    if desc and LICENCE_RE.search(desc):
+        return "licence-b"
+    entry = bool(ENTRY_RE.search(blob))
+    if desc and EXPERIENCE_NUMERIC_RE.search(desc):
+        return "experience-3plus"
+    if desc and EXPERIENCE_VAGUE_RE.search(desc) and not entry:
+        return "experience-vague"
+    ls, _ = lane_score(title, desc)
+    if ls == 0:
+        return "no-core-lane"
+    # Generic quality spray (lane 12 only) needs entry or English signal.
+    if ls < 24 and not (entry or ENGLISH_RE.search(blob)):
+        return "generic-no-entry-english"
+    return None
 
-EXPERIENCE_HARD_RE = re.compile(
-    r"("
-    r"(?:mindestens|mind\.?|min\.?|minimum|wenigstens)\s*"
-    r"(?:\d+|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn)\s*"
-    r"j(?:ahre|ahren|ahr)\b|"
-    r"\bab\s+(?:\d+|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn)\s+"
-    r"j(?:ahre|ahren|ahr)\b|"
-    r"(?:über|ueber|mehr\s+als)\s+\d+\s+j(?:ahre|ahren|ahr)\b|"
-    r"\d+\+?\s*j(?:ahre|ahren|ahr)\s+(?:berufs)?erfahrung\b|"
-    r"\d+\s*-?\s*jährige?\s+(?:berufs)?erfahrung\b|"
-    r"(?:zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn)\s*-?\s*jährige?\s+"
-    r"(?:berufs)?erfahrung\b|"
-    r"\d+\s*(?:-|–|bis)\s*\d+\s*j(?:ahre|ahren|ahr)\s+(?:berufs)?erfahrung\b|"
-    r"(?:berufs)?erfahrung\s*:?\s*\d+\s*(?:-|–|bis)?\s*\d*\s*jahre?\b|"
-    r"sie\s+(?:haben|verfügen\s+über|verfuegen\s+ueber|bringen)\s+"
-    r".{0,20}?\d+\s*j(?:ahre|ahren|ahr)\b|"
-    r"einschlägige\s+(?:berufs)?erfahrung|"
-    r"einschlaegige\s+(?:berufs)?erfahrung|"
-    r"(?:berufs)?erfahrung\s+(?:erforderlich|vorausgesetzt|zwingend|notwendig|"
-    r"ist\s+voraussetzung|wird\s+erwartet)|"
-    r"(?:berufs)?erfahrung\s+wird\s+vorausgesetzt|"
-    r"(?:mehrjährige|mehrjaehrige|langjährige|langjaehrige|"
-    r"fundierte|ausgeprägte|ausgepraegte|nachweisbare)\s+(?:berufs)?erfahrung|"
-    r"mehrere\s+jahre\s+(?:berufs)?erfahrung|"
-    r"mehrere\s+jahre\s+erfahrung|"
-    r"langjährige\s+erfahrung"
-    r")", re.IGNORECASE)
+def rank_score(job):
+    title = clean_title(job.get("title", ""))
+    desc = clean_text(job.get("description", ""))
+    blob = f"{title} {desc}"
+    ls, _ = lane_score(title, desc)
+    s = ls
+    if ENTRY_RE.search(title):
+        s += 25
+    elif ENTRY_RE.search(desc):
+        s += 15
+    if ENGLISH_RE.search(blob):
+        s += 12
+    if job.get("company") and fold(job["company"]) not in (
+            "jobware", "bundesagentur", "arbeitnow"):
+        s += 5
+    if len(desc) >= MIN_DESC_CHARS:
+        s += 10
+    if GERMAN_HARD_RE.search(desc):
+        s -= 12
+    s += SOURCE_PRIORITY.get(job.get("source", ""), 0) * 2
+    return s
 
-HARD_REJECT_BODY_RE = re.compile(
-    r"("
-    r"\bc1\b|\bc2\b|muttersprache|"
-    r"fließend.?deutsch|fliessend.?deutsch|"
-    r"native.?german|deutsch.?als.?muttersprache|"
-    r"französisch|french|spanisch|italienisch|niederländisch|"
-    r"maternity.?cover|temporary.?contract|befristet.?auf|"
-    r"kyc|aml|geldwäsche|compliance|bankkaufmann|bankkauffrau|"
-    r"data.?steward|master.?data|stammdaten|"
-    r"hochspannung|freileitung|schaltanlage"
-    r")", re.IGNORECASE)
+def dedupe(jobs):
+    """Collapse same normalized title across sources; keep richest record."""
+    best = {}
+    for j in jobs:
+        j["title"] = clean_title(j.get("title", ""))
+        j["company"] = clean_text(j.get("company", ""))
+        if fold(j["company"]) in ("jobware", "bundesagentur", "arbeitnow"):
+            j["company"] = ""
+        j["location"] = clean_text(j.get("location", ""))
+        j["description"] = clean_text(j.get("description", ""))
+        key = norm_key(j["title"])
+        if not key:
+            continue
+        richness = (len(j["description"]) + (200 if j["company"] else 0)
+                    + SOURCE_PRIORITY.get(j.get("source", ""), 0) * 100)
+        if key not in best or richness > best[key][0]:
+            # keep direct-apply email/route from any copy
+            if key in best:
+                for f in ("apply_email", "apply_url"):
+                    if not j.get(f) and best[key][1].get(f):
+                        j[f] = best[key][1][f]
+            best[key] = (richness, j)
+    return [j for _, j in best.values()]
 
-ANCHOR_TERMS = [
-    "pyironflow", "electrochemical", "electrochemistry", "elektrochemie",
-    "elektrochemisch", "potentiostat", "palmsens", "emstat",
-    "ender3", "ender 3", "positioniersystem",
-    "lab automation", "laboratory automation", "laborautomation",
-    "laborautomatisierung", "laborinformatik", "lab informatics",
-    "material acceleration", "self-driving lab", "self driving lab",
-    "autonomous lab", "autonomes labor",
-    "json-ld", "jsonld", "prov-o", "provo", "opmw", "ro-crate",
-    "provenance", "provenienz", "fair data", "fair-data",
-    "research data", "forschungsdaten", "forschungsdatenmanagement",
-    "messsystem", "mess- und positioniersystem", "messsystemanalyse",
-    "msa", "gage r&r", "gr&r", "kalibrierung", "kalibrierroutine",
-    "prüfmittel", "pruefmittel", "prüfmittelmanagement",
-    "prüfmittelüberwachung", "prüfstand", "teststand", "prüflabor",
-    "messtechnik", "messtechniker", "messingenieur", "measurement engineer",
-    "measurement system", "sensorintegration", "sensor integration",
-    "schnittstellentest", "interface testing",
-    "cobot", "kollaborativer roboter", "collaborative robot",
-    "omron", "tm5", "tmflow", "imbus", "imb-io",
-    "induktive wegaufnehmer", "induktiver wegaufnehmer", "inductive probe",
-    "wellenmessung", "shaft measurement",
-    "testingenieur", "test engineer", "testautomatisierung",
-    "test automation", "test bench", "prüfstandsentwickler",
-    "technischer redakteur", "technical writer",
-    "technische dokumentation", "technical documentation",
-]
+def extract_apply_route(text, url=""):
+    m = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text or "")
+    email = ""
+    if m and not re.search(r"example|noreply|no-reply|datenschutz|privacy",
+                           m.group(0), re.I):
+        email = m.group(0)
+    return email, url
 
-DOMAIN_BOOST_TERMS = [
-    "automatisierung", "automation", "automatisierungsingenieur",
-    "systemintegration", "system integration", "systemintegrator",
-    "inbetriebnahme", "commissioning", "robotik", "robotics", "roboter",
-    "qualitätssicherung", "quality assurance", "qualitätsmanagement",
-    "validierung", "validation", "prüfbericht", "prüfplan",
-    "sensorik", "sensor", "hardware", "interface", "schnittstelle",
-    "din iso", "din en iso", "iso 9001", "iatf", "vda",
-    "python", "matlab", "labview", "vba",
-    "api", "rest", "docker", "git", "sql", "linux",
-    "anforderungsanalyse", "requirements engineer", "anforderungsmanagement",
-    "messsoftware", "datenerfassung", "datenauswertung",
-]
-
-WEAK_TERMS = ["prozess", "process", "projekt", "project",
-              "dokumentation", "documentation", "team", "analytisch"]
-
-ENTRY_LEVEL_PHRASES = [
-    "berufseinsteiger", "berufseinstieg", "einstiegsposition",
-    "berufsanfänger", "berufsanfaenger", "hochschulabsolvent",
-    "absolvent", "trainee", "graduate", "entry level", "entry-level",
-    "young professional", "einsteiger", "junior", "juniorstelle",
-    "quereinsteiger", "quereinstieg",
-    "keine berufserfahrung", "ohne berufserfahrung",
-    "keine vorkenntnisse", "ohne vorkenntnisse",
-    "erfahrung ist egal", "erfahrung egal",
-    "berufserfahrung nicht erforderlich", "erfahrung nicht erforderlich",
-    "berufserfahrung nicht zwingend", "erfahrung nicht zwingend",
-    "berufserfahrung von vorteil", "erfahrung von vorteil",
-    "erste berufserfahrung", "erste erfahrung",
-    "erste berührungspunkte", "erste kenntnisse",
-    "bereitschaft zur einarbeitung", "einarbeitung",
-    "0-1 jahre", "0-2 jahre", "0-3 jahre", "1-2 jahre", "1-3 jahre",
-    "bis zu 2 jahre", "bis zu 3 jahre", "maximal 2 jahre", "maximal 3 jahre",
-    "auch berufseinsteiger", "berufseinsteiger willkommen",
-    "berufseinsteiger sind auch willkommen",
-    "auch ohne berufserfahrung", "auch quereinsteiger",
-]
-
-ENTRY_TITLE_TERMS = ["junior", "trainee", "absolvent", "einsteiger",
-                     "graduate", "berufseinsteiger", "hochschulabsolvent",
-                     "entry level", "entry-level", "young professional",
-                     "quereinsteiger"]
-
-MAX_SCORE = 15
-MIN_MATCH = 55
-ENTRY_RESERVE_NON_ENTRY = 4
-
-CV_SUMMARY = """
-M.Sc. Advanced Industrial Engineering (Grade 1.9), TH Rosenheim. B.Tech Mechanical Engineering.
-
-BAM Berlin Master's Thesis: "Visual Programming Workflow for Electrochemical Automation"
-- Node-based automation workflow in PyironFlow (Python) for electrochemical measurements.
-- Integrated Ender3 positioning unit with PalmSens potentiostat via serial communication and REST APIs.
-- Calibration and validation: positional accuracy, timing, data integrity.
-- FAIR data: JSON-LD metadata, PROV-O / OPMW provenance, RO-Crate.
-- Docker / Git for reproducible test environments.
-
-Cobot Project (Omron TM5-900, TH Rosenheim):
-- Automated shaft measurement: inductive probes, IMBus I/O modules, digital I/O.
-- Custom workpiece carriers and gripper jaws (additive manufacturing).
-- Calibration routine every 100 parts / 1 hour.
-
-Professional Experience: 6 years Federal Bank — requirements analysis, project coordination, system rollouts, regulated documentation.
-
-Languages: English C1, German B2. Work permit Section 18b.
-"""
-
-groq_client = Groq(api_key=GROQ_KEY) if GROQ_KEY else None
-gemini_client = genai.Client(api_key=GEMINI_KEY)
-
+# -------------------------------------------------------------------- fetch
 def fetch_arbeitnow():
     try:
-        r = requests.get("https://www.arbeitnow.com/api/job-board-api", timeout=30)
+        r = requests.get("https://www.arbeitnow.com/api/job-board-api",
+                         headers=HEADERS, timeout=30)
         r.raise_for_status()
-        return [{"title": j.get("title", ""), "company": j.get("company_name", ""),
-                 "location": j.get("location", ""), "description": j.get("description", ""),
-                 "url": j.get("url", ""), "source": "arbeitnow"}
-                for j in r.json().get("data", [])]
+        out = []
+        for j in r.json().get("data", []):
+            loc = clean_text(j.get("location", ""))
+            if not re.search(r"germany|deutschland|austria|österreich|"
+                             r"berlin|münchen|munich|hamburg|frankfurt|"
+                             r"köln|stuttgart|leipzig|dresden|hannover|"
+                             r"nürnberg|wien|vienna|graz|linz", loc, re.I):
+                continue
+            desc = clean_text(j.get("description", ""))
+            email, _ = extract_apply_route(desc)
+            out.append({"title": j.get("title", ""),
+                        "company": j.get("company_name", ""),
+                        "location": loc, "description": desc,
+                        "url": j.get("url", ""), "source": "arbeitnow",
+                        "apply_email": email})
+        return out
     except Exception as e:
-        print(f"Arbeitnow error: {e}"); return []
+        print(f"arbeitnow error: {e}")
+        return []
+
+BA_QUERIES = [
+    "Laborautomatisierung", "Laborautomation", "Junior Projektmanager Labor",
+    "Messtechniker", "Messtechnik Ingenieur", "Messingenieur",
+    "Testingenieur", "Prüftechniker", "Prüfstandtechniker",
+    "Kalibriertechniker", "Kalibrierung", "Qualitätstechniker",
+    "Validierungstechniker", "Applikationsingenieur",
+    "Technischer Support Messtechnik", "Cobot", "Robotik Ingenieur",
+    "Lab Automation Engineer", "Measurement Engineer", "Test Engineer",
+    "Calibration Engineer", "Application Engineer Instrumentation",
+    "Python Testautomatisierung", "Requirements Engineer",
+    "Berufseinsteiger Messtechnik", "ohne Erfahrung Qualität",
+    "Junior Qualitätsingenieur", "Junior Testingenieur",
+]
 
 def fetch_bundesagentur():
-    headers = {"X-API-Key": "jobboerse-jobsuche"}
-    queries = [
-        "Laborautomation", "Laborautomatisierung", "Automatisierungsingenieur",
-        "Prüfmittelentwickler", "Prüfmittelplaner", "Prüfingenieur",
-        "Testingenieur", "Messtechnik Ingenieur", "Messtechniker",
-        "Messingenieur", "Kalibriertechniker", "Kalibrieringenieur",
-        "Systemintegrator", "Inbetriebnahmeingenieur", "Prüfstandsentwickler",
-        "Laborinformatiker", "Technischer Redakteur",
-        "Lab Automation Engineer", "Laboratory Automation Engineer",
-        "Test Engineer", "Test Automation Engineer", "Measurement Engineer",
-        "Calibration Engineer", "System Integration Engineer",
-        "Scientific Software Developer", "Research Data Engineer",
-        "Requirements Engineer", "PyironFlow", "electrochemical automation",
-        "potentiostat", "FAIR data", "JSON-LD", "PROV-O", "metadata",
-        "cobot", "collaborative robot", "Omron TM5", "IMBus", "Wellenmessung",
-    ]
+    headers = {**HEADERS, "X-API-Key": "jobboerse-jobsuche"}
     jobs, seen = [], set()
-    for q in queries:
-        params = {"was": q, "size": 40, "page": 1, "veroeffentlichtseit": 14}
+    for q in BA_QUERIES:
         try:
             r = requests.get(
-                "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs",
-                headers=headers, params=params, timeout=30)
+                "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service"
+                "/pc/v6/jobs", headers=headers, timeout=30,
+                params={"was": q, "size": 40, "page": 1,
+                        "veroeffentlichtseit": 7})
             if r.status_code != 200:
                 continue
-            data = r.json()
-            results = data.get("ergebnisliste") or data.get("ergebnisse") or []
-            print(f"  BA '{q}': {len(results)}")
-            for j in results:
+            for j in (r.json().get("ergebnisliste") or []):
                 if not isinstance(j, dict):
                     continue
-                t = j.get("stellenangebotsTitel") or j.get("titel") or j.get("beruf") or ""
-                if not isinstance(t, str) or not t.strip() or t.strip() in seen:
+                ref = j.get("referenznummer", "")
+                title = j.get("stellenangebotsTitel") or j.get("titel") or ""
+                if not title or ref in seen:
                     continue
-                seen.add(t.strip())
+                seen.add(ref)
                 loc = ""
-                lok = j.get("stellenlokationen")
-                if isinstance(lok, list) and lok and isinstance(lok[0], dict):
-                    addr = lok[0].get("adresse", {})
-                    if isinstance(addr, dict):
-                        loc = addr.get("ort", "") or ""
-                desc = j.get("beschreibung") or ""
+                lok = j.get("stellenlokationen") or []
+                if lok and isinstance(lok[0], dict):
+                    addr = lok[0].get("adresse") or {}
+                    loc = addr.get("ort", "") if isinstance(addr, dict) else ""
                 jobs.append({
-                    "title": t.strip(), "company": j.get("firma") or j.get("arbeitgeber") or "",
-                    "location": loc or "Germany", "description": desc if isinstance(desc, str) else "",
-                    "url": f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{j.get('referenznummer','')}",
-                    "source": "bundesagentur"})
+                    "title": title,
+                    "company": j.get("firma") or j.get("arbeitgeber") or "",
+                    "location": loc or "Germany",
+                    "description": clean_text(j.get("beschreibung") or ""),
+                    "url": "https://www.arbeitsagentur.de/jobsuche/"
+                           f"jobdetail/{ref}",
+                    "source": "bundesagentur", "ref": ref})
         except Exception as e:
-            print(f"  BA '{q}' exception: {e}")
+            print(f"BA '{q}': {e}")
+    print(f"BA raw: {len(jobs)}")
     return jobs
 
-def _html_job_fetch(base_url, queries, link_pattern, source_name,
-                    default_location="Germany"):
-    jobs, seen = [], set()
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; JobRadar/1.0)"}
-    for q in queries:
-        try:
-            r = requests.get(f"{base_url}{quote(q)}", headers=headers, timeout=20)
-            if r.status_code != 200:
-                print(f"  {source_name} '{q}': HTTP {r.status_code}")
-                continue
-            hits = 0
-            for m in re.finditer(link_pattern, r.text, re.DOTALL):
-                path, inner = m.group(1), re.sub(r"<[^>]+>", "", m.group(2)).strip()
-                if not inner or len(inner) < 5 or len(inner) > 140:
-                    continue
-                key = (path, inner)
-                if key in seen:
-                    continue
-                seen.add(key)
-                base = "/".join(base_url.split("/")[:3])
-                url = path if path.startswith("http") else base + path
-                jobs.append({"title": inner, "company": source_name,
-                             "location": default_location, "description": "",
-                             "url": url, "source": source_name})
-                hits += 1
-            print(f"  {source_name} '{q}': {hits}")
-        except Exception as e:
-            print(f"  {source_name} '{q}' exception: {e}")
-    return jobs
+JOBWARE_QUERIES = [
+    "Messtechnik", "Laborautomatisierung", "Testingenieur",
+    "Kalibrierung", "Prüftechnik", "Applikationsingenieur",
+    "Measurement Engineer", "Test Engineer", "Laboratory Automation",
+    "Qualitätstechniker", "Cobot", "Validierung",
+]
 
 def fetch_jobware():
-    return _html_job_fetch(
-        "https://www.jobware.de/jobs/?q=",
-        ["Messtechnik", "Laborautomation", "Prüfmittel", "Testingenieur",
-         "Automatisierung", "Kalibrierung", "Measurement Engineer",
-         "Test Engineer", "Laboratory Automation"],
-        r'href="(/job/[^"#?]+|/stellenangebote/[^"#?]+)"[^>]*>(.*?)</a>', "jobware")
+    jobs, seen = [], set()
+    for q in JOBWARE_QUERIES:
+        try:
+            r = requests.get(f"https://www.jobware.de/jobs/?q={quote(q)}",
+                             headers=HEADERS, timeout=20)
+            if r.status_code != 200:
+                continue
+            r.encoding = r.apparent_encoding or "utf-8"
+            for m in re.finditer(
+                    r'href="(/job/[^"#?]+|/stellenangebote/[^"#?]+)"'
+                    r'[^>]*>(.*?)</a>', r.text, re.S):
+                url = urljoin("https://www.jobware.de", m.group(1))
+                title = clean_title(m.group(2))
+                if url in seen or len(title) < 6:
+                    continue
+                seen.add(url)
+                jobs.append({"title": title, "company": "",
+                             "location": "", "description": "",
+                             "url": url, "source": "jobware"})
+        except Exception as e:
+            print(f"jobware '{q}': {e}")
+    print(f"jobware raw: {len(jobs)}")
+    return jobs
 
-def build_prompt(job):
-    desc = job['description'][:2500] if job['description'].strip() else \
-        "(not available — score based on title, company, location only)"
-    return f"""You are a BRUTAL, STRICT technical recruiter. Do not be generous. Do not assume.
-Read the FULL description. If the work is actually sales, support, or admin, score 0 regardless of title.
+# ----------------------------------------------------------------- enrich
+def _jsonld_jobposting(html_text):
+    for m in re.finditer(
+            r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>',
+            html_text, re.S | re.I):
+        try:
+            data = json.loads(html_lib.unescape(m.group(1)).strip())
+        except Exception:
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            d = stack.pop()
+            if isinstance(d, dict):
+                if d.get("@type") == "JobPosting":
+                    return d
+                stack.extend(v for v in d.values()
+                             if isinstance(v, (dict, list)))
+            elif isinstance(d, list):
+                stack.extend(d)
+    return None
 
-CANDIDATE:
-{CV_SUMMARY}
+def parse_detail_html(html_text, job):
+    """Fill title/company/location/description from a detail page. Pure."""
+    jp = _jsonld_jobposting(html_text)
+    if jp:
+        if jp.get("title"):
+            job["title"] = clean_title(jp["title"])
+        org = jp.get("hiringOrganization") or {}
+        if isinstance(org, dict) and org.get("name"):
+            job["company"] = clean_text(org["name"])
+        loc = jp.get("jobLocation") or {}
+        if isinstance(loc, list):
+            loc = loc[0] if loc else {}
+        addr = (loc.get("address") or {}) if isinstance(loc, dict) else {}
+        if isinstance(addr, dict) and addr.get("addressLocality"):
+            job["location"] = clean_text(addr["addressLocality"])
+        if jp.get("description"):
+            job["description"] = clean_text(jp["description"])
+    if len(job.get("description", "")) < MIN_DESC_CHARS:
+        # Fallback: strip scripts/styles/tags, keep the longest text block.
+        body = re.sub(r"<(script|style|nav|header|footer)[^>]*>.*?</\1>",
+                      " ", html_text, flags=re.S | re.I)
+        text = clean_text(body)
+        if len(text) > len(job.get("description", "")):
+            job["description"] = text[:12000]
+        if not job.get("company"):
+            m = re.search(r'property="og:site_name"[^>]+content="([^"]+)"',
+                          html_text)
+            # og:site_name is the board, not employer — ignore it.
+        m = re.search(r"<h1[^>]*>(.*?)</h1>", html_text, re.S | re.I)
+        if m and len(clean_title(m.group(1))) > 6:
+            job["title"] = clean_title(m.group(1))
+    email, _ = extract_apply_route(job.get("description", ""))
+    if email:
+        job["apply_email"] = email
+    return job
 
-JOB:
-Title: {job['title']}
-Location: {job['location']}
-Description: {desc}
+def enrich_jobware(job):
+    try:
+        r = requests.get(job["url"], headers=HEADERS, timeout=20)
+        if r.status_code != 200:
+            return job
+        r.encoding = r.apparent_encoding or "utf-8"
+        return parse_detail_html(r.text, job)
+    except Exception as e:
+        print(f"enrich jobware {job['url']}: {e}")
+        return job
 
-STRONG FIT (score 80-95):
-- Lab automation / Laboratory automation engineer (Python, workflow)
-- Electrochemical / potentiostat automation
-- Measurement Engineer / Messtechniker / Messingenieur
-- Test Engineer / Testingenieur / Prüfstandstechniker
-- Calibration Engineer / Kalibriertechniker
-- System Integration Engineer (hardware/software, sensor, measurement)
-- Scientific Software Developer (workflow, provenance, Python)
-- Technical Writer / Technischer Redakteur
-- Research Data Engineer (FAIR data, metadata, Python)
-- Requirements Engineer
+def _deep_text(obj, keys):
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() in keys and isinstance(v, str):
+                out.append(v)
+            else:
+                out.extend(_deep_text(v, keys))
+    elif isinstance(obj, list):
+        for v in obj:
+            out.extend(_deep_text(v, keys))
+    return out
 
-HARD ZERO (score 0, never above):
-- If the description mentions >50% of the time: sales, customer support, answering calls, scheduling, admin work.
-- KYC / AML / Compliance / Bankkaufmann / Financial Crime / Sanctions
-- Data Steward / Data Governance / Master Data / SAP Stammdaten
-- IT-Systemintegrator / Fachinformatiker / No-Code / Low-Code / SaaS / CRM
-- Sales / Account Manager / Account Executive / Vertrieb
-- Full Stack / Backend / Frontend / DevOps / Cloud Engineer
-- Senior / Lead / Head of / Director / Principal
-- Audit / Risk Management / Regulatory Affairs
+def enrich_ba(job):
+    """BA list API returns no description; try detail API, then HTML."""
+    ref = job.get("ref", "")
+    if ref:
+        try:
+            enc = base64.b64encode(ref.encode()).decode()
+            r = requests.get(
+                "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service"
+                f"/pc/v4/jobdetails/{quote(enc, safe='')}",
+                headers={**HEADERS, "X-API-Key": "jobboerse-jobsuche"},
+                timeout=20)
+            if r.status_code == 200:
+                data = r.json()
+                parts = _deep_text(data, {
+                    "stellenangebotsbeschreibung", "beschreibung",
+                    "aufgaben", "anforderungen", "profil", "wirbieten"})
+                desc = clean_text(" ".join(parts))
+                if len(desc) >= MIN_DESC_CHARS:
+                    job["description"] = desc[:12000]
+                    email, _ = extract_apply_route(desc)
+                    if email:
+                        job["apply_email"] = email
+                    return job
+        except Exception as e:
+            print(f"BA detail api {ref}: {e}")
+    try:
+        r = requests.get(job["url"], headers=HEADERS, timeout=20)
+        if r.status_code == 200:
+            r.encoding = r.apparent_encoding or "utf-8"
+            job = parse_detail_html(r.text, job)
+    except Exception as e:
+        print(f"BA detail html {ref}: {e}")
+    return job
 
-LOW FIT (score 5-20):
-- Controller / FP&A / Accounting
-- UI/UX / Designer
-- IT-Systemadministrator / Network Admin
-- HR Generalist / Recruiter
-- Trade roles (Schweißer, Elektriker, Monteur, Zerspaner, CNC)
+# -------------------------------------------------------------------- LLM
+def build_batch_prompt(batch):
+    items = []
+    for i, j in enumerate(batch):
+        items.append({
+            "id": i, "title": j["title"], "company": j.get("company", ""),
+            "location": j.get("location", ""),
+            "description": j["description"][:2200]})
+    return f"""You are a strict recruiter scoring jobs for ONE candidate.
+Score each job 0-100 with this rubric (sum, then apply caps):
+- Core lane fit (0-40): lab automation / measurement-test-calibration /
+  cobot-robotics / instrumentation application-support / Python workflow.
+  Generic quality only = max 15 here. Off-core = 0.
+- Entry accessibility (0-25): junior/ohne Erfahrung/0-2 Jahre/absolvent
+  = 20-25; unstated = 8; 3+ years or mehrjährig = 0.
+- Language (0-20): English-primary = 20; English+German B1/B2 ok = 14;
+  German assumed = 7; sehr gutes/verhandlungssicheres Deutsch or C1 = 2.
+- Practical (0-15): direct email route, small/mid firm, DE/AT, no licence,
+  no heavy travel/shift = high; agency/big-name/licence/travel = low.
+Caps: licence B required = max 30. Agency (FERCHAU etc) = max 30.
+Sales/support/admin actual work = max 20. Senior = max 20.
+Be brutal: 70+ means genuinely worth applying today.
 
-RULES:
-- Explicit C1 German required = cap at 40.
-- "Verhandlungssichere Deutschkenntnisse" = cap at 55.
-- B2 German required, no English-primary = cap at 65.
-- More than 3 years experience required = cap at 40.
-- "Mehrjährige Berufserfahrung" or "mindestens 3 Jahre" = cap at 25.
-- "Berufserfahrung erforderlich" / "nachweisbare Erfahrung" = cap at 30.
-- If the description is empty, cap at 65.
+CANDIDATE: {CV_SUMMARY}
 
-Answer with ONLY the integer. No explanation.
-"""
+JOBS (JSON): {json.dumps(items, ensure_ascii=False)}
 
-def parse_score(text):
+Reply ONLY JSON: {{"results":[{{"id":0,"score":0,"why":"one short line",
+"blockers":"short, or none","route":"email/portal/unknown",
+"language":"EN/DE/mixed","experience":"entry/unstated/3plus"}}]}}
+One entry per job id, same order."""
+
+def parse_batch(text, n):
     if not text:
         return None
-    nums = re.findall(r"\b(\d{1,3})\b", text)
-    for n in reversed(nums):
-        i = int(n)
-        if 0 <= i <= 100:
-            return i
-    return None
-
-def score_groq(job):
-    if not groq_client:
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
         return None
-    
-    # We use the models explicitly listed in your screenshot
-    models_to_try = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
-    
-    for model in models_to_try:
-        for attempt in range(2):
+    try:
+        data = json.loads(m.group(0))
+    except Exception:
+        return None
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        return None
+    out = {}
+    for r in results:
+        if isinstance(r, dict) and isinstance(r.get("id"), int) \
+                and 0 <= r["id"] < n:
             try:
-                r = groq_client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": build_prompt(job)}],
-                    temperature=0.0, max_completion_tokens=2048,
-                    reasoning_effort="low")
-                s = parse_score(r.choices[0].message.content)
-                if s is not None:
-                    return s
-            except Exception as e:
-                msg = str(e)
-                if "429" in msg or "rate_limit" in msg:
-                    wait = 45
-                    mm = re.search(r"try again in ([\d.]+)s", msg)
-                    if mm:
-                        wait = min(float(mm.group(1)) + 3, 120)
-                    time.sleep(wait)
-                else:
-                    print(f"  Groq {model} error: {e}")
-                    time.sleep(2)
-    return None
+                r["score"] = max(0, min(100, int(r.get("score", 0))))
+            except Exception:
+                continue
+            out[r["id"]] = r
+    return out or None
 
-def score_gemini(job):
-    for model in ["gemini-2.5-flash", "gemini-2.0-flash"]:
-        for attempt in range(2):
+def score_batch(batch):
+    prompt = build_batch_prompt(batch)
+    if Groq and GROQ_KEY:
+        client = Groq(api_key=GROQ_KEY)
+        for model in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+            for attempt in range(2):
+                try:
+                    r = client.chat.completions.create(
+                        model=model, temperature=0,
+                        max_completion_tokens=3000, reasoning_effort="low",
+                        response_format={"type": "json_object"},
+                        messages=[{"role": "user", "content": prompt}])
+                    parsed = parse_batch(
+                        r.choices[0].message.content, len(batch))
+                    if parsed:
+                        return parsed
+                except Exception as e:
+                    msg = str(e)
+                    print(f"groq {model}: {msg[:160]}")
+                    if "429" in msg:
+                        mm = re.search(r"try again in ([\d.]+)s", msg)
+                        time.sleep(min(float(mm.group(1)) + 3, 90)
+                                   if mm else 45)
+                    else:
+                        time.sleep(2)
+    if genai and GEMINI_KEY:
+        client = genai.Client(api_key=GEMINI_KEY)
+        for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
             try:
-                r = gemini_client.models.generate_content(
-                    model=model, contents=build_prompt(job))
-                s = parse_score(r.text)
-                if s is not None:
-                    return s
+                r = client.models.generate_content(
+                    model=model, contents=prompt)
+                parsed = parse_batch(r.text, len(batch))
+                if parsed:
+                    return parsed
             except Exception as e:
-                if "503" in str(e):
-                    time.sleep(8); continue
-                break
+                print(f"gemini {model}: {str(e)[:160]}")
+                time.sleep(5)
     return None
 
-def find_anchor(tl, bl):
-    for term in ANCHOR_TERMS:
-        if term in tl or term in bl:
-            return term
-    return None
-
-def rank_and_filter(jobs):
-    entry_pool, other_pool = [], []
-    seen = set()
-    stats = {"title": 0, "experience": 0, "body": 0,
-             "no_anchor": 0, "kept": 0, "entry": 0, "other": 0}
-
-    for job in jobs:
-        title = job["title"].strip()
-        if not title or title in seen:
-            continue
-        seen.add(title)
-
-        tl = title.lower()
-        bl = (job.get("description") or "").lower()
-        body_head = bl[:500]
-
-        if HARD_REJECT_TITLE_RE.search(tl):
-            stats["title"] += 1; continue
-        if EXPERIENCE_HARD_RE.search(bl):
-            stats["experience"] += 1; continue
-        if HARD_REJECT_BODY_RE.search(bl):
-            stats["body"] += 1; continue
-
-        anchor = find_anchor(tl, body_head) or find_anchor("", bl)
-        if anchor is None:
-            stats["no_anchor"] += 1; continue
-
-        domain_hits = sum(1 for p in DOMAIN_BOOST_TERMS if p in (tl + " " + bl))
-        weak_hits = sum(1 for p in WEAK_TERMS if p in (tl + " " + body_head))
-        anchor_in_title = 1 if find_anchor(tl, "") else 0
-
-        rank = 10 * anchor_in_title + 2 * domain_hits + 1 * weak_hits
-
-        if job.get("source") in ("academics_de", "kowi", "euraxess",
-                                 "jobriver", "jobs_daheim", "englishjobs",
-                                 "germantechjobs", "jobvector", "jobware",
-                                 "research_in_germany", "wila_bonn", "jooble",
-                                 "adzuna", "google_jobs"):
-            rank += 4
-
-        entry_hits = sum(1 for p in ENTRY_LEVEL_PHRASES if p in bl)
-        is_entry = entry_hits > 0 or any(k in tl for k in ENTRY_TITLE_TERMS)
-        if entry_hits:
-            rank += min(entry_hits * 5, 40)
-        if any(k in tl for k in ENTRY_TITLE_TERMS):
-            rank += 25
-
-        job["anchor"] = anchor
-        job["is_entry"] = is_entry
-        stats["kept"] += 1
-        if is_entry:
-            stats["entry"] += 1
-            entry_pool.append((rank, job))
-        else:
-            stats["other"] += 1
-            other_pool.append((rank, job))
-
-    entry_pool.sort(key=lambda x: x[0], reverse=True)
-    other_pool.sort(key=lambda x: x[0], reverse=True)
-
-    cap_entry = max(MAX_SCORE - ENTRY_RESERVE_NON_ENTRY, 1)
-    take_entry = entry_pool[:cap_entry]
-    take_other = other_pool[:MAX_SCORE - len(take_entry)]
-    selected = take_entry + take_other
-    selected.sort(key=lambda x: x[0], reverse=True)
-
-    print(f"Rejected (title): {stats['title']}")
-    print(f"Rejected (experience): {stats['experience']}")
-    print(f"Rejected (body/domain): {stats['body']}")
-    print(f"Rejected (no ANCHOR): {stats['no_anchor']}")
-    print(f"Surviving: {stats['kept']} (entry: {stats['entry']}, other: {stats['other']})")
-    print(f"Selected: {len(selected)} (entry: {len(take_entry)}, other: {len(take_other)})")
-    return [j for _, j in selected]
-
+# ---------------------------------------------------------------- telegram
 def send_tg(text):
+    if not TELEGRAM_TOKEN or not CHAT_ID:
+        print(text)
+        return
     try:
         requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
             json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
                   "disable_web_page_preview": True}, timeout=15)
     except Exception as e:
-        print(f"Telegram error: {e}")
+        print(f"telegram: {e}")
+
+def esc(s):
+    return html_lib.escape(clean_text(s or ""))
+
+def format_matches(matches, scored):
+    if not matches:
+        return (f"🎯 Job Radar: 0 matches ≥{MIN_MATCH} "
+                f"({scored} scored, title-only excluded)")
+    lines = [f"<b>🎯 Job Radar — {len(matches)} matches ≥{MIN_MATCH}</b>"]
+    for m in matches:
+        entry = " 🌱" if ENTRY_RE.search(
+            m["title"] + " " + m["description"]) else ""
+        route = m.get("apply_email") or m.get("llm_route") or "portal"
+        lines.append(
+            f"<b>{m['score']}%</b>{entry} "
+            f"<a href=\"{esc(m['url'])}\">{esc(m['title'])}</a>\n"
+            f"{esc(m.get('company') or '?')} · "
+            f"{esc(m.get('location') or '?')} · {esc(m['source'])}\n"
+            f"✅ {esc(m.get('why', ''))}\n"
+            f"⚠️ {esc(m.get('blockers', 'none'))} · ✉️ {esc(route)}")
+    return "\n\n".join(lines)
+
+# -------------------------------------------------------------------- main
+def pipeline(jobs, enrich=True):
+    jobs = dedupe(jobs)
+    print(f"after dedupe: {len(jobs)}")
+    # Cheap title/company gate first (description gates re-run post-enrich).
+    cand = [j for j in jobs if not hard_reject(
+        {**j, "description": j["description"] or "x"})]
+    cand.sort(key=rank_score, reverse=True)
+    cand = cand[:MAX_ENRICH]
+    print(f"prefilter candidates: {len(cand)}")
+    if enrich:
+        for j in cand:
+            if len(j["description"]) >= MIN_DESC_CHARS and j["company"]:
+                continue
+            if j["source"] == "jobware":
+                enrich_jobware(j)
+            elif j["source"] == "bundesagentur":
+                enrich_ba(j)
+            time.sleep(0.4)
+    cand = dedupe(cand)  # enrichment may reveal duplicate real titles
+    kept, reasons = [], {}
+    for j in cand:
+        reason = hard_reject(j)
+        if reason:
+            reasons[reason] = reasons.get(reason, 0) + 1
+            continue
+        if len(j["description"]) < MIN_DESC_CHARS:
+            reasons["title-only"] = reasons.get("title-only", 0) + 1
+            continue
+        kept.append(j)
+    print(f"rejects: {reasons}")
+    kept.sort(key=rank_score, reverse=True)
+    return kept[:MAX_SCORE_JOBS]
 
 def main():
-    print("=== Fetching ===")
-    sources = [
-        ("arbeitnow", fetch_arbeitnow),
-        ("bundesagentur", fetch_bundesagentur),
-        ("jobware", fetch_jobware),
-    ]
-
-    all_jobs = []
-    for name, fn in sources:
-        try:
-            batch = fn()
-            if name == "arbeitnow":
-                batch = [j for j in batch if is_dach(j["location"])]
-            all_jobs.extend(batch)
-        except Exception as e:
-            print(f"  {name} fatal: {e}")
-
-    print(f"Total usable: {len(all_jobs)}\n")
-
-    candidates = rank_and_filter(all_jobs)
-    print(f"\nWill score: {len(candidates)}\n")
-
+    jobs = fetch_arbeitnow() + fetch_bundesagentur() + fetch_jobware()
+    print(f"raw total: {len(jobs)}")
+    candidates = pipeline(jobs)
+    print(f"scoring {len(candidates)} enriched candidates")
     matches = []
-    for i, job in enumerate(candidates, 1):
-        entry_tag = "🌱" if job.get("is_entry") else "  "
-        print(f"[{i}/{len(candidates)}] {entry_tag} {job['title']} — "
-              f"{job['location']} (anchor: {job.get('anchor','-')})")
-        pct = score_groq(job)
-        if pct is None:
-            pct = score_gemini(job)
-        if pct is None:
-            time.sleep(12); continue
-        print(f"  {pct}%")
-        if pct >= MIN_MATCH:
-            matches.append({**job, "pct": pct})
-        time.sleep(12)
-
-    matches.sort(key=lambda x: (x.get("is_entry", False), x["pct"]), reverse=True)
-    print(f"\nMatches: {len(matches)}")
-
-    if not matches:
-        send_tg(f"🎯 Job Radar: 0 matches above {MIN_MATCH}% "
-                f"({len(candidates)} scored)")
-        return
-
-    source_label = {
-        "arbeitnow": "arbeitnow", "bundesagentur": "BA",
-        "jobware": "Jobware",
-    }
-
-    lines = [f"<b>🎯 Job Radar — {len(matches)} matches</b>"]
-    for m in matches:
-        badge = "🌱 " if m.get("is_entry") else ""
-        line = (f"<b>{m['pct']}%</b> {badge}— <a href=\"{m['url']}\">{m['title']}</a>\n"
-                f"{m['company']} · {m['location']} · "
-                f"{source_label.get(m['source'], m['source'])}\n"
-                f"🎯 Anchor: <i>{m.get('anchor','-')}</i>")
-        lines.append(line)
-    send_tg("\n\n".join(lines))
+    for i in range(0, len(candidates), BATCH_SIZE):
+        batch = candidates[i:i + BATCH_SIZE]
+        results = score_batch(batch)
+        if not results:
+            print("batch scoring failed, skipping batch")
+            continue
+        for idx, job in enumerate(batch):
+            r = results.get(idx)
+            if not r:
+                continue
+            print(f"  {r['score']}% {job['title']} @ {job.get('company')}")
+            if r["score"] >= MIN_MATCH:
+                matches.append({**job, "score": r["score"],
+                                "why": r.get("why", ""),
+                                "blockers": r.get("blockers", "none"),
+                                "llm_route": r.get("route", "")})
+    matches.sort(key=lambda m: m["score"], reverse=True)
+    send_tg(format_matches(matches, len(candidates)))
 
 if __name__ == "__main__":
     main()
