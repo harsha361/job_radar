@@ -6,6 +6,9 @@ on:
     - cron: '0 13 * * *'   # afternoon fresh-postings sweep
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: job-radar
   cancel-in-progress: false
@@ -29,3 +32,10 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GROQ_KEY: ${{ secrets.GROQ_KEY }}
+      - name: Commit results for Muse
+        if: always()
+        run: |
+          git config user.name "job-radar"
+          git config user.email "job-radar@users.noreply.github.com"
+          git add results.json
+          git diff --cached --quiet || git commit -m "chore(radar): update results.json" && git push
