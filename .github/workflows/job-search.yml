@@ -37,5 +37,5 @@ jobs:
         run: |
           git config user.name "job-radar"
           git config user.email "job-radar@users.noreply.github.com"
-          git add results.json
+          git add results.json seen.json
           git diff --cached --quiet || git commit -m "chore(radar): update results.json" && git push
