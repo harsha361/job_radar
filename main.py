@@ -659,7 +659,7 @@ def main():
     print(f"raw total: {len(jobs)}")
     candidates = pipeline(jobs)
     print(f"scoring {len(candidates)} enriched candidates")
-    matches = []
+    matches, scored_all = [], []
     for i in range(0, len(candidates), BATCH_SIZE):
         batch = candidates[i:i + BATCH_SIZE]
         results = score_batch(batch)
@@ -671,12 +671,23 @@ def main():
             if not r:
                 continue
             print(f"  {r['score']}% {job['title']} @ {job.get('company')}")
+            scored_all.append({k: job.get(k, "") for k in
+                ("title", "company", "location", "url", "source", "email")} |
+                {"score": r["score"], "why": r.get("why", ""),
+                 "blockers": r.get("blockers", "none"),
+                 "route": r.get("route", ""), "entry": bool(job.get("entry"))})
             if r["score"] >= MIN_MATCH:
                 matches.append({**job, "score": r["score"],
                                 "why": r.get("why", ""),
                                 "blockers": r.get("blockers", "none"),
                                 "llm_route": r.get("route", "")})
     matches.sort(key=lambda m: m["score"], reverse=True)
+    scored_all.sort(key=lambda m: m["score"], reverse=True)
+    import datetime
+    with open("results.json", "w", encoding="utf-8") as f:
+        json.dump({"run_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                   "min_match": MIN_MATCH, "matches": scored_all[:len(matches)],
+                   "scored": scored_all}, f, ensure_ascii=False, indent=1)
     send_tg(format_matches(matches, len(candidates)))
 
 if __name__ == "__main__":
