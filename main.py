@@ -42,9 +42,9 @@ GROQ_KEY = os.environ.get("GROQ_KEY", "")
 
 MIN_MATCH = 70
 MIN_DESC_CHARS = 300          # below this = title-only, never alert
-MAX_SCORE_JOBS = 30           # LLM budget per run
+MAX_SCORE_JOBS = 60           # LLM budget per run
 BATCH_SIZE = 10
-MAX_ENRICH = 70               # detail-page fetches per run
+MAX_ENRICH = 120               # detail-page fetches per run
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; JobRadar/2.0)"}
 SOURCE_PRIORITY = {"bundesagentur": 3, "arbeitnow": 2, "jobware": 1}
 
@@ -304,6 +304,11 @@ BA_QUERIES = [
     "Python Testautomatisierung", "Requirements Engineer",
     "Berufseinsteiger Messtechnik", "ohne Erfahrung Qualität",
     "Junior Qualitätsingenieur", "Junior Testingenieur",
+    "Junior Projektmanager Labor", "Projektmanager Robotik",
+    "Software Assurance Validierung", "URS Requirements",
+    "Technischer Support Englisch", "Serviceingenieur Messtechnik",
+    "Qualitätsprüfer Messtechnik", "Prüfer Signaltechnik",
+    "Junior Applikationsingenieur", "Trainee Qualität",
 ]
 
 def fetch_bundesagentur():
@@ -349,6 +354,8 @@ JOBWARE_QUERIES = [
     "Kalibrierung", "Prüftechnik", "Applikationsingenieur",
     "Measurement Engineer", "Test Engineer", "Laboratory Automation",
     "Qualitätstechniker", "Cobot", "Validierung",
+    "Junior Projektmanager Laborautomatisierung", "Robotik",
+    "Technischer Support", "Qualitätsprüfer", "ohne Erfahrung",
 ]
 
 def fetch_jobware():
@@ -658,6 +665,13 @@ def main():
     jobs = fetch_arbeitnow() + fetch_bundesagentur() + fetch_jobware()
     print(f"raw total: {len(jobs)}")
     candidates = pipeline(jobs)
+    try:
+        seen_urls=set(json.load(open("seen.json")))
+    except Exception:
+        seen_urls=set()
+    fresh=[c for c in candidates if c["url"] not in seen_urls]
+    print(f"seen-cache skip {len(candidates)-len(fresh)}")
+    candidates=fresh or candidates[:10]
     print(f"scoring {len(candidates)} enriched candidates")
     matches, scored_all = [], []
     for i in range(0, len(candidates), BATCH_SIZE):
@@ -684,6 +698,7 @@ def main():
     matches.sort(key=lambda m: m["score"], reverse=True)
     scored_all.sort(key=lambda m: m["score"], reverse=True)
     import datetime
+    json.dump(sorted(seen_urls|{c["url"] for c in candidates}), open("seen.json","w"))
     with open("results.json", "w", encoding="utf-8") as f:
         json.dump({"run_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                    "min_match": MIN_MATCH, "matches": scored_all[:len(matches)],
