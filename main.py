@@ -13,7 +13,7 @@ Design rules (why v1 sent trash):
   robotics > instrumentation application/support > Python workflow/data >
   quality/validation. Generic spray only survives with entry/English signal.
 - LLM: ONE Groq call per batch of 10, JSON in/out, explicit rubric,
-  why/blockers/route per job. Threshold 70.
+  why/blockers/route per job. Threshold 65.
 """
 import base64
 import html as html_lib
@@ -40,7 +40,7 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "")
 GROQ_KEY = os.environ.get("GROQ_KEY", "")
 
-MIN_MATCH = 70
+MIN_MATCH = 65
 MIN_DESC_CHARS = 300          # below this = title-only, never alert
 MAX_SCORE_JOBS = 60           # LLM budget per run
 BATCH_SIZE = 10
@@ -519,7 +519,7 @@ Score each job 0-100 with this rubric (sum, then apply caps):
   no heavy travel/shift = high; agency/big-name/licence/travel = low.
 Caps: licence B required = max 30. Agency (FERCHAU etc) = max 30.
 Sales/support/admin actual work = max 20. Senior = max 20.
-Be brutal: 70+ means genuinely worth applying today.
+Be brutal: 65+ means genuinely worth applying today.
 
 CANDIDATE: {CV_SUMMARY}
 
